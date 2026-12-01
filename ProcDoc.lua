@@ -1508,8 +1508,13 @@ local function ShowActionProcAlert(actionProc, isDimmed, customDuration, forceRe
         alertObj._appliedDim = wantDim
         ProcDoc_ReanchorAlert(alertObj)
 
+        local now = GetTime()
         if not ProcDocDB.globalVars.isMuted then
-            ProcDoc_PlayAlertSound(true)
+            -- Anti-spam guard: never replay sound for the same action proc within 1.5s unless it was cast
+            if (not state.lastSoundTime) or ((now - state.lastSoundTime) >= 1.5) then
+                ProcDoc_PlayAlertSound(true)
+                state.lastSoundTime = now
+            end
         end
         ProcDoc_Trace("Action proc shown: " .. tostring(spellName) .. (wantDim and " (dimmed)" or " (ready)"))
 
@@ -1581,16 +1586,42 @@ local function FindSpellBookIndexByName(spellName)
     return nil
 end
 
--- Helper: remaining cooldown seconds for a spellbook spell (0 if ready or unknown)
-local function GetSpellCooldownRemaining(spellName)
-    local idx = FindSpellBookIndexByName(spellName)
-    if not idx then return 0, false end
-    local start, duration, enable = GetSpellCooldown(idx, BOOKTYPE_SPELL or "spell")
-    if start and duration and start > 0 and duration > 0 then
-        local rem = (start + duration) - GetTime()
-        if rem > 0 then return rem, true end
+-- Helper: check spellbook presence and real cooldown (> 1.5s GCD) for a spell.
+-- Returns: onRealCD (bool), cdRem (number), known (bool)
+local function GetSpellCooldownInfo(spellName)
+    local numTabs = GetNumSpellTabs and GetNumSpellTabs() or 0
+    local totalSpells = 0
+    local foundIdx = nil
+    for t = 1, numTabs do
+        local _, _, offset, numSpells = GetSpellTabInfo(t)
+        if offset and numSpells and numSpells > 0 then
+            totalSpells = totalSpells + numSpells
+            if not foundIdx and spellName then
+                for i = offset + 1, offset + numSpells do
+                    local sName = GetSpellName(i, BOOKTYPE_SPELL or "spell")
+                    if sName == spellName then
+                        foundIdx = i
+                        break
+                    end
+                end
+            end
+        end
     end
-    return 0, true
+    -- If spellbook hasn't loaded yet (totalSpells == 0), don't falsely block action-bar checks
+    if totalSpells == 0 then
+        return false, 0, true
+    end
+    if not foundIdx then
+        return false, 0, false
+    end
+    local start, duration = GetSpellCooldown(foundIdx, BOOKTYPE_SPELL or "spell")
+    if start and duration and start > 0 and duration > 1.5 then
+        local rem = (start + duration) - GetTime()
+        if rem > 0 then
+            return true, rem, true
+        end
+    end
+    return false, 0, true
 end
 
 -- Spellbook-driven action proc checks (for abilities that should show when off cooldown while in combat)
@@ -1683,6 +1714,19 @@ local function FindActionSlotAndCheck(actionProc)
 
     state.slot = foundSlot
 
+    -- Check spellbook ownership and real cooldown (> 1.5s GCD):
+    -- 1) Never alert for abilities the character hasn't learned (e.g. switched talent spec).
+    -- 2) Never show/dim or play sound while the ability is still on real cooldown.
+    local onRealCD, cdRem, known = GetSpellCooldownInfo(spellName)
+    if not known then
+        state.combatExpire = nil
+        state.timedOut     = nil
+        if state.isActive then
+            HideActionProcAlert(actionProc)
+        end
+        return
+    end
+
     local dimOnLowResource = (not ProcDocDB) or (not ProcDocDB.globalVars) or (ProcDocDB.globalVars.dimOnLowResource ~= false)
     local combatRem = (state.combatExpire and (state.combatExpire - now)) or 0
     if combatRem <= 0 then
@@ -1690,19 +1734,17 @@ local function FindActionSlotAndCheck(actionProc)
         combatRem = 0
     end
 
+    if onRealCD then
+        -- Suppress alert completely while on real cooldown; if combat window outlasts CD, it will appear once ready
+        if state.isActive then
+            HideActionProcAlert(actionProc)
+        end
+        return
+    end
+
     local usable, notEnoughMana = nil, nil
     if foundSlot then
         usable, notEnoughMana = IsUsableAction(foundSlot)
-        if (usable or notEnoughMana) and actionProc.useSpellbookForCooldown then
-            local idx = FindSpellBookIndexByName(actionProc.spellName)
-            if idx then
-                local _, duration = GetSpellCooldown(idx, BOOKTYPE_SPELL or "spell")
-                if duration and duration > 1.5 then
-                    usable = nil
-                    notEnoughMana = nil
-                end
-            end
-        end
     end
 
     if usable then
@@ -1714,13 +1756,8 @@ local function FindActionSlotAndCheck(actionProc)
             ShowActionProcAlert(actionProc, true, (combatRem > 0) and combatRem or nil, false)
         end
     elseif combatRem > 0 and dimOnLowResource then
-        -- Combat-triggered reactive window (e.g. Overpower/Revenge in another stance or Arcane Surge on resist)
-        local cdRem, known = GetSpellCooldownRemaining(spellName)
-        if (not known) or cdRem < combatRem then
-            ShowActionProcAlert(actionProc, true, combatRem, false)
-        elseif state.isActive then
-            HideActionProcAlert(actionProc)
-        end
+        -- Off cooldown and within reactive window (e.g. Overpower/Revenge in another stance or Arcane Surge on resist)
+        ShowActionProcAlert(actionProc, true, combatRem, false)
     else
         state.timedOut = nil
         if state.isActive then
@@ -1738,14 +1775,29 @@ local function TriggerCombatActionProc(actionProc)
     end
     local spellName = actionProc.spellName or actionProc.buffName
     local window = GetActionProcDuration(spellName) or 5
-    local cdRem, known = GetSpellCooldownRemaining(spellName)
-    -- Only ignore if we know the spell is on a cooldown longer than the entire proc window
-    if known and cdRem >= window then
+    local onRealCD, cdRem, known = GetSpellCooldownInfo(spellName)
+    -- Ignore spells the character does not know (e.g. switched talent spec)
+    if not known then
+        ProcDoc_Trace("Ignored unlearned reactive proc: " .. tostring(spellName))
         return
     end
     local now = GetTime()
     local state = actionProcStates[spellName] or {}
     actionProcStates[spellName] = state
+    -- If on real cooldown (> 1.5s GCD): do NOT show alert or play sound.
+    -- If the cooldown finishes before the proc window expires, record combatExpire silently so it pops once ready.
+    if onRealCD then
+        if cdRem < window then
+            state.combatExpire = now + window
+            state.timedOut     = nil
+        end
+        if state.isActive then
+            HideActionProcAlert(actionProc)
+        end
+        ProcDoc_Trace("Suppressed reactive proc on CD: " .. tostring(spellName) .. string.format(" (%.1fs CD)", cdRem))
+        return
+    end
+
     state.combatExpire = now + window
     state.timedOut     = nil
 
@@ -1767,8 +1819,9 @@ local function ClearCombatActionProc(spellName)
     if not actionProc then return end
     local st = actionProcStates[spellName]
     if st then
-        st.combatExpire = nil
-        st.timedOut     = nil
+        st.combatExpire  = nil
+        st.timedOut      = nil
+        st.lastSoundTime = nil
     end
     HideActionProcAlert(actionProc)
 end
@@ -1879,8 +1932,12 @@ actionFrame:SetScript("OnEvent", function()
     local a3  = arg3
 
     if e == "ACTIONBAR_SLOT_CHANGED" or e == "SPELLS_CHANGED" then
-        -- only forget where the icons were; the next usable/cooldown update re-evaluates as before
+        -- forget cached slots and immediately drop any unlearned action procs (e.g. talent switch)
         ProcDoc_InvalidateActionSlots()
+        if e == "SPELLS_CHANGED" then
+            CheckAllActionProcs()
+            UpdateSpellbookActionProcs()
+        end
     elseif e == "PLAYER_LOGIN" then
         ProcDoc_EnableNampowerCVars()
         if ProcDoc_NampowerPresent() and table.getn(actionProcs) > 0 then
